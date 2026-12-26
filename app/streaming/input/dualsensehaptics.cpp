@@ -36,6 +36,9 @@
 #include <chrono>
 #ifdef __APPLE__
 #include <cstdlib>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
 #endif
 #include <condition_variable>
 #include <deque>
@@ -51,8 +54,37 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto staleChunk = std::chrono::milliseconds(40);
+#ifdef __APPLE__
+// Windows' 10 ms of speaker sound arrive as two packets at once. The first wakes
+// the worker, which then holds its lock for microseconds just as the second one
+// comes in. Losing that one would also throw away the sound already waiting.
+void waitBriefly(std::unique_lock<std::mutex>& lock) {
+    const auto giveUp = Clock::now() + std::chrono::milliseconds(2);
+    while (!lock.owns_lock() && Clock::now() < giveUp) {
+        std::this_thread::yield();
+        (void)lock.try_lock();
+    }
+}
+#endif
 constexpr auto idleTimeout = std::chrono::milliseconds(60);
 constexpr auto period = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
+#ifdef __APPLE__
+// macOS wakes ordinary threads 3-5 ms late to save power, whatever their QoS
+// class. Ask for the punctual scheduling audio threads get.
+void wakeOnTime() {
+    mach_timebase_info_data_t base{};
+    mach_timebase_info(&base);
+    const auto ticks = [&](std::chrono::nanoseconds time) {
+        return uint32_t(uint64_t(time.count()) * base.denom / base.numer);
+    };
+    thread_time_constraint_policy_data_t policy{ticks(period), ticks(std::chrono::milliseconds(1)),
+                                                ticks(std::chrono::milliseconds(5)), true};
+    if (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                          reinterpret_cast<thread_policy_t>(&policy),
+                          THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS)
+        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "DualSense waveform output runs without punctual scheduling");
+}
+#endif
 
 struct Chunk {
     uint32_t sequence;
@@ -166,6 +198,9 @@ struct Backend {
                         const uint8_t *pcm, uint16_t frames) {
       // Dropping one bounded audio block is preferable to stalling control.
       std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
+#ifdef __APPLE__
+      waitBriefly(guard);
+#endif
       if (!guard.owns_lock()) return;
       if (!owner || owner != speakerOwnerToken.load()) return;
       if (stopped || failed || !speakerOutputReady() || !pcm || frames == 0 ||
@@ -251,13 +286,23 @@ struct Playback final : Backend {
     // be felt. Awake, everything is sent, as on Windows and Linux.
     static constexpr int faintPeak = 3; // of 127
     uint64_t sentBlocks = 0, faintBlocks = 0, lateBlocks = 0;
-    uint64_t speakerBlocks = 0, unsentSpeakerFrames = 0;
+    uint64_t speakerBlocks = 0, unsentSpeakerFrames = 0, speakerGaps = 0, speakerCuts = 0;
     bool motorsMoving = false;
 
+    // Windows hands over speaker sound 10 ms at a time, and each piece can be
+    // some 15 ms late behind the host's control loop and a video frame. Start
+    // with 20 ms in reserve, or the first moments of every word break up.
+    static constexpr size_t speakerStart = (DualSenseBtAudio::inputFrames + 960) * 2;
+    static constexpr auto speakerStartWait = std::chrono::milliseconds(45);
+    static constexpr size_t speakerFade = 96; // 2 ms
+    static constexpr auto lateHaptics = std::chrono::milliseconds(4);
+
     // Keep at most the newest two whole blocks (21 ms) after a slow write.
-    bool dropLateBlocks() {
+    // Next to speaker sound, which does not wait for late vibration, keep one
+    // more: the same delays would otherwise insert silence and then drop it.
+    bool dropLateBlocks(bool speakerSounds) {
         uint8_t late[SAXENSE_PCM_BYTES];
-        while (SDL_AudioStreamAvailable(converter) >= 3 * SAXENSE_PCM_BYTES) {
+        while (SDL_AudioStreamAvailable(converter) >= (speakerSounds ? 4 : 3) * SAXENSE_PCM_BYTES) {
             if (SDL_AudioStreamGet(converter, late, sizeof(late)) != sizeof(late)) return false;
             ++lateBlocks;
         }
@@ -273,10 +318,11 @@ struct Playback final : Backend {
 #ifdef __APPLE__
         if (sentBlocks || unsentSpeakerFrames)
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "DualSense blocks: %llu sent (%llu with speaker sound), %llu too faint to feel, %llu dropped because Bluetooth was busy; "
-                        "%llu ms of speaker sound not sent because the link sleeps",
+                        "DualSense blocks: %llu sent (%llu with speaker sound), %llu too faint to feel, %llu dropped because they came late; "
+                        "speaker sound: %llu cuts because it came late, %llu gaps on the way, %llu ms not sent because the link sleeps",
                         (unsigned long long)sentBlocks, (unsigned long long)speakerBlocks, (unsigned long long)faintBlocks,
-                        (unsigned long long)lateBlocks, (unsigned long long)unsentSpeakerFrames / 48);
+                        (unsigned long long)lateBlocks, (unsigned long long)speakerCuts, (unsigned long long)speakerGaps,
+                        (unsigned long long)unsentSpeakerFrames / 48);
 #endif
     }
 
@@ -310,6 +356,10 @@ struct Playback final : Backend {
         auto speakerLastNonzero = Clock::time_point{};
         auto speakerFirstNonzero = Clock::time_point{};
         bool speakerPrimed = false;
+#endif
+#ifdef __APPLE__
+        bool speakerFadeIn = false;
+        wakeOnTime();
 #endif
         auto deadline = Clock::now();
         std::unique_lock<std::mutex> lock(mutex);
@@ -357,6 +407,9 @@ struct Playback final : Backend {
             while (!speakerQueue.empty()) {
                 auto chunk = speakerQueue.front();
                 speakerQueue.pop_front();
+#ifdef __APPLE__
+                speakerGaps += speakerPrimed && (chunk.flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY);
+#endif
                 if (now - chunk.received > staleChunk || (chunk.flags & ML_SPEAKER_PCM_FLAG_DISCONTINUITY)) {
                     speakerFifo.clear();
                     speakerPrimed = false;
@@ -375,8 +428,13 @@ struct Playback final : Backend {
                     if (speakerFirstNonzero == Clock::time_point{}) speakerFirstNonzero = now;
                 }
                 // Bound latency if the network producer gets ahead.
+#ifdef __APPLE__
+                if (speakerFifo.size() > speakerStart * 2)
+                    speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - speakerStart);
+#else
                 if (speakerFifo.size() > DualSenseBtAudio::inputFrames * 2 * 4)
                     speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - DualSenseBtAudio::inputFrames * 2);
+#endif
             }
 #endif
             while (!queue.empty()) {
@@ -398,7 +456,7 @@ struct Playback final : Backend {
                     failed = true; break;
                 }
 #ifdef __APPLE__
-                if (!dropLateBlocks()) { failed = true; break; }
+                if (!dropLateBlocks(speakerPrimed)) { failed = true; break; }
 #endif
             }
             if (failed) break;
@@ -408,6 +466,12 @@ struct Playback final : Backend {
             }
 #ifdef __APPLE__
             const bool starved = SDL_AudioStreamAvailable(converter) < SAXENSE_PCM_BYTES;
+            // Speaker reports cannot wait long for vibration, but the few
+            // milliseconds until its next packet beat a silent block.
+            if (starved && speakerPrimed && now - lastNonzero <= idleTimeout && now < deadline + lateHaptics) {
+                wake.wait_until(lock, deadline + lateHaptics, [&] { return stopped || !queue.empty(); });
+                continue;
+            }
 #endif
             uint8_t samples[SAXENSE_PCM_BYTES] {};
             if (SDL_AudioStreamAvailable(converter) >= SAXENSE_PCM_BYTES &&
@@ -424,24 +488,53 @@ struct Playback final : Backend {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
             const bool speakerPending = speaker && speakerLastNonzero != Clock::time_point{} &&
                 now - speakerLastNonzero <= std::chrono::milliseconds(80);
+#ifdef __APPLE__
+            if (speakerPending && !speakerPrimed &&
+                (speakerFifo.size() >= speakerStart ||
+                 (!speakerFifo.empty() && now - speakerFirstNonzero >= speakerStartWait))) speakerPrimed = true;
+#else
             if (speakerPending && !speakerPrimed &&
                 (speakerFifo.size() >= DualSenseBtAudio::inputFrames * 2 ||
                  now - speakerFirstNonzero >= std::chrono::milliseconds(20))) speakerPrimed = true;
+#endif
             const bool speakerActive = speakerPending && speakerPrimed;
             // Prebuffered samples also need discontinuity packets, including
             // silent ones, so the worker can discard obsolete audio promptly.
             speakerMode = speakerPending;
             std::array<int16_t, DualSenseBtAudio::inputFrames * 2> speakerSamples{};
             if (speakerActive) {
+#ifdef __APPLE__
+                const size_t ready = std::min(speakerFifo.size(), speakerSamples.size());
+#endif
                 for (auto &sample : speakerSamples) {
                     if (speakerFifo.empty()) break;
                     sample = speakerFifo.front();
                     speakerFifo.pop_front();
                 }
+#ifdef __APPLE__
+                if (speakerFadeIn) {
+                    ++speakerCuts;
+                    for (size_t i = 0; i < speakerFade * 2; ++i)
+                        speakerSamples[i] = int16_t(speakerSamples[i] * int(i / 2) / int(speakerFade));
+                }
+                speakerFadeIn = false;
+                if (ready < speakerSamples.size()) {
+                    // The rest is late. Fade out and fill the reserve again: one
+                    // short pause instead of a click in every block.
+                    for (size_t i = 0; i < std::min(ready, speakerFade * 2); ++i)
+                        speakerSamples[ready - 1 - i] = int16_t(speakerSamples[ready - 1 - i] * int(i / 2) / int(speakerFade));
+                    speakerPrimed = false;
+                    speakerFirstNonzero = now;
+                    speakerFadeIn = true;
+                }
+#endif
             } else if (!speakerPending) {
                 speakerFifo.clear();
                 speakerPrimed = false;
                 speakerFirstNonzero = {};
+#ifdef __APPLE__
+                speakerFadeIn = false;
+#endif
             }
             active = !hapticsIdle || speakerPending;
             const auto outputOwner = speakerOwner;
@@ -1139,6 +1232,9 @@ void DualSenseHaptics::receiveSpeaker(uint16_t slot, uint64_t owner, uint32_t ge
   if (!pcm || frames == 0 || frames > ML_SPEAKER_PCM_MAX_FRAMES)
     return;
   std::unique_lock<std::mutex> lock(registryMutex, std::try_to_lock);
+#ifdef __APPLE__
+  waitBriefly(lock);
+#endif
   if (!lock.owns_lock()) return;
   if (slot >= registry.size() || !registry[slot])
     return;

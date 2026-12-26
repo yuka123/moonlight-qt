@@ -54,8 +54,10 @@ device as SDL's hidapi (`DevSrvsID:` path), shared rather than seized; if
 GameController owns the pad instead, it is used only when it is the one DualSense
 connected. SDL hides the input-category `backend ready` line by default, so on
 macOS look for `DualSense waveform output uses IOKit`. The log ends each session
-that played haptics with the IOKit write count, its slowest write, and how many blocks
-were sent, too faint to feel, or dropped because Bluetooth was busy. macOS lets
+that played haptics with the IOKit write count, its slowest write, how many blocks
+were sent, too faint to feel, or dropped because they came late, and how often
+late data cut the speaker sound. Windows hands over that sound 10 ms at a time,
+so on macOS it starts with 20 ms in reserve. macOS lets
 the pad's link sleep between polls and gives it one small packet every 15 ms, or
 7.5 ms while Game Mode is on, so continuous haptics lose about two blocks in
 three without Game Mode and one in three with it. Controller speaker sound does

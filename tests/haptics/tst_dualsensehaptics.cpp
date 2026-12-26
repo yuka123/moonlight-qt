@@ -809,6 +809,68 @@ static void testBluetoothLinkChanges() {
     playback->worker.join();
     require(!playback->failed, "changing link playback did not fail");
 }
+
+// Speaker sound arrives 10 ms at a time and some of it late. Words must play
+// whole, and a real hole must cost one pause rather than a click per block.
+static void testLateSpeakerSound() {
+    struct AwakeOutput final : DualSenseHidOutput {
+        bool write(const uint8_t*, size_t) override { return true; }
+    };
+    auto playback = std::make_shared<Playback>();
+    playback->output = std::make_unique<AwakeOutput>();
+    playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, 3000);
+    playback->speaker = std::make_unique<DualSenseBtAudio>();
+    require(playback->converter != nullptr && playback->speaker->ready(), "late speaker playback ready");
+    playback->worker = std::thread([p = playback.get()] { p->run(); });
+    std::array<uint8_t, 960> tone{}, silence{};
+    for (unsigned i = 0; i < 480; ++i) MlHapticsWrite16(tone.data() + i * 2, 8000);
+    unsigned packet = 0, piece = 0;
+    auto start = Clock::time_point{};
+    const auto send = [&](unsigned pieces, bool sounds) {
+        for (; pieces; --pieces, ++piece) {
+            std::this_thread::sleep_until(start + std::chrono::milliseconds(piece * 10 + (piece % 4 == 1 ? 14 : 0)));
+            for (unsigned half = 0; half < 2; ++half, ++packet)
+                playback->receiveSpeaker(playback->speakerOwnerToken, 1, packet, packet * 240, 0,
+                                         sounds ? tone.data() : silence.data(), 240);
+        }
+    };
+    const auto cuts = [&] { std::lock_guard<std::mutex> lock(playback->mutex); return playback->speakerCuts; };
+    uint64_t inWords = 0, withHole = 0;
+    std::thread([&] {
+        wakeOnTime();
+        start = Clock::now();
+        for (unsigned word = 0; word < 3; ++word) { send(31, true); send(20, false); }
+        inWords = cuts();
+        send(20, true);
+        start += std::chrono::milliseconds(40);
+        send(20, true);
+        withHole = cuts() - inWords;
+    }).join();
+    require(inWords == 0, "late pieces do not cut words");
+    require(withHole == 1, "a hole in the sound is one pause");
+    { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
+    playback->wake.notify_all();
+    playback->worker.join();
+    require(!playback->failed && playback->speakerBlocks >= 100, "late speaker sound is played");
+    require(playback->speakerGaps == 0, "a busy worker does not lose sound");
+
+    struct IdleBackend final : Backend {
+        void notify() override {}
+        bool speakerOutputReady() const override { return true; }
+    } busy;
+    std::unique_lock<std::mutex> held(busy.mutex);
+    std::atomic<bool> calling{false};
+    std::thread delivery([&] {
+        calling = true;
+        busy.receiveSpeaker(busy.speakerOwnerToken, 1, 0, 0, 0, tone.data(), 240);
+    });
+    while (!calling) std::this_thread::yield();
+    const auto release = Clock::now() + std::chrono::microseconds(300);
+    while (Clock::now() < release) {}
+    held.unlock();
+    delivery.join();
+    require(busy.speakerQueue.size() == 1, "sound waits for a briefly busy worker");
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -835,6 +897,7 @@ int main(int argc, char** argv) {
         testBluetoothLinkMeter();
         repeatIfStalled(testBusyBluetooth);
         repeatIfStalled(testBluetoothLinkChanges);
+        repeatIfStalled(testLateSpeakerSound);
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();
