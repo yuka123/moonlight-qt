@@ -54,7 +54,12 @@ device as SDL's hidapi (`DevSrvsID:` path), shared rather than seized; if
 GameController owns the pad instead, it is used only when it is the one DualSense
 connected. SDL hides the input-category `backend ready` line by default, so on
 macOS look for `DualSense waveform output uses IOKit`. The log ends each session
-that played haptics with the IOKit write count and its slowest write. A controller hidden from Moonlight
+that played haptics with the IOKit write count, its slowest write, and how many blocks
+were sent, too faint to feel, or dropped because Bluetooth was busy. macOS gives
+the pad one small packet every 15 ms, or 7.5 ms while Game Mode is on, so
+continuous haptics lose about two blocks in three without Game Mode and one in
+three with it. The client also asks the pad for full motor power, which macOS
+lowers when the pad connects. A controller hidden from Moonlight
 by another input mapper will not expose native waveform/trigger support.
 
 Check distinct left/right native effects while moving both sticks and using

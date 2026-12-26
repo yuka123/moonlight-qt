@@ -104,6 +104,7 @@ public:
     unsigned consecutiveFailures = 0;
     uint64_t reports = 0, slowReports = 0, rejected = 0;
     std::chrono::steady_clock::duration longest {};
+    std::chrono::steady_clock::time_point fullPowerAt {};
 
     bool supportsReport(size_t size) const override { return size <= size_t(maxOutput); }
 
@@ -149,6 +150,29 @@ public:
 
     bool configure(const uint8_t* report, size_t size) override {
         return submit(report, size) == kIOReturnSuccess;
+    }
+
+    // macOS turns the rumble/haptic motors down by three of seven 12.5% steps
+    // when a DualSense connects over Bluetooth, and SDL never sets that field.
+    // Ask for full power; repeat now and then in case macOS sets it again.
+    void prepare() override {
+        const auto now = std::chrono::steady_clock::now();
+        if (fullPowerAt != std::chrono::steady_clock::time_point{} &&
+            now - fullPowerAt < std::chrono::seconds(30)) return;
+        fullPowerAt = now;
+        uint8_t report[78] {};
+        report[0] = 0x31;
+        report[2] = 0x10;
+        report[4] = 0x40; // Only the motor power byte (39) is valid; 0 = no reduction.
+        uint32_t crc = ~UINT32_C(0xEADA2D49); // HID output prefix 0xA2, as in packet.h
+        for (size_t i = 0; i < sizeof(report) - 4; ++i) {
+            crc ^= report[i];
+            for (unsigned bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ (UINT32_C(0xEDB88320) & (0u - (crc & 1)));
+        }
+        crc = ~crc;
+        for (unsigned i = 0; i < 4; ++i) report[sizeof(report) - 4 + i] = uint8_t(crc >> (i * 8));
+        submit(report, sizeof(report)); // A failure is counted and logged; haptics still play.
     }
 };
 

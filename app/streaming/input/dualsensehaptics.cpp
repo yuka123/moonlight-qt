@@ -35,6 +35,9 @@
 #include <limits>
 #include <algorithm>
 #include <chrono>
+#ifdef __APPLE__
+#include <cstdlib>
+#endif
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -242,12 +245,36 @@ struct Playback final : Backend {
     bool speakerOutputReady() const override { return speaker && speaker->ready(); }
     bool dropIdleSpeakerSilence() const override { return true; }
 #endif
+#ifdef __APPLE__
+    // macOS gives a DualSense one small Bluetooth packet every 15 ms (7.5 ms in
+    // Game Mode) and a waveform report needs two, so the link cannot carry all
+    // 94 reports/s. Spend it only on blocks that can be felt.
+    static constexpr int faintPeak = 3; // of 127
+    uint64_t sentBlocks = 0, faintBlocks = 0, lateBlocks = 0;
+    bool motorsMoving = false;
+
+    // Keep at most the newest two whole blocks (21 ms) after a slow write.
+    bool dropLateBlocks() {
+        uint8_t late[SAXENSE_PCM_BYTES];
+        while (SDL_AudioStreamAvailable(converter) >= 3 * SAXENSE_PCM_BYTES) {
+            if (SDL_AudioStreamGet(converter, late, sizeof(late)) != sizeof(late)) return false;
+            ++lateBlocks;
+        }
+        return true;
+    }
+#endif
 
     ~Playback() override {
         { std::lock_guard<std::mutex> lock(mutex); stopped = true; }
         wake.notify_all();
         if (worker.joinable()) worker.join();
         if (converter) SDL_FreeAudioStream(converter);
+#ifdef __APPLE__
+        if (sentBlocks)
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "DualSense waveform blocks: %llu sent, %llu too faint to feel, %llu dropped because Bluetooth was busy",
+                        (unsigned long long)sentBlocks, (unsigned long long)faintBlocks, (unsigned long long)lateBlocks);
+#endif
     }
 
     void notify() override { wake.notify_all(); }
@@ -296,6 +323,9 @@ struct Playback final : Backend {
                 // cannot inadvertently disable waveform playback.
                 lock.unlock();
                 SDL_GameControllerRumble(controller, 0, 0, 0);
+#ifdef __APPLE__
+                output->prepare();
+#endif
                 lock.lock();
                 waveformMode = true;
             }
@@ -350,12 +380,25 @@ struct Playback final : Backend {
                 if (SDL_AudioStreamPut(converter, chunk.pcm.data(), chunk.frames * 4) < 0) {
                     failed = true; break;
                 }
+#ifdef __APPLE__
+                if (!dropLateBlocks()) { failed = true; break; }
+#endif
             }
             if (failed) break;
             if (Clock::now() < deadline) {
                 wake.wait_until(lock, deadline, [&] { return stopped; });
                 continue;
             }
+#ifdef __APPLE__
+            // Between two network packets there is nothing to play yet. Wait
+            // for the next one instead of cutting the effect with silence.
+            if (now - lastNonzero <= idleTimeout &&
+                SDL_AudioStreamAvailable(converter) < SAXENSE_PCM_BYTES) {
+                wake.wait_until(lock, lastNonzero + idleTimeout + std::chrono::milliseconds(1),
+                                [&] { return stopped || !queue.empty(); });
+                continue;
+            }
+#endif
             uint8_t samples[SAXENSE_PCM_BYTES] {};
             if (SDL_AudioStreamAvailable(converter) >= SAXENSE_PCM_BYTES &&
                 SDL_AudioStreamGet(converter, samples, sizeof(samples)) != sizeof(samples)) {
@@ -394,6 +437,18 @@ struct Playback final : Backend {
             const auto outputOwner = speakerOwner;
 #else
             active = !hapticsIdle;
+#endif
+#ifdef __APPLE__
+            if (!hapticsIdle) {
+                const bool faint = std::all_of(samples, samples + sizeof(samples), [](uint8_t sample) {
+                    return std::abs(int(int8_t(sample))) <= faintPeak;
+                });
+                if (faint && !motorsMoving) { ++faintBlocks; continue; }
+                // One silent block ends an effect; the idle block below repeats it.
+                if (faint) memset(samples, 0, sizeof(samples));
+                motorsMoving = !faint;
+            } else motorsMoving = false;
+            sentBlocks += includeHaptics;
 #endif
             lock.unlock();
             bool success = true;

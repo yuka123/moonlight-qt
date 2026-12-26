@@ -16,6 +16,10 @@ public:
     // Initial feature negotiation must not mistake a transient drop for a
     // successfully configured device.
     virtual bool configure(const uint8_t* report, size_t size) { return write(report, size); }
+#ifdef __APPLE__
+    // Called before a waveform starts, on the thread that calls write().
+    virtual void prepare() {}
+#endif
 };
 
 std::unique_ptr<DualSenseHidOutput> openDualSenseBluetoothOutput(SDL_GameController* controller);

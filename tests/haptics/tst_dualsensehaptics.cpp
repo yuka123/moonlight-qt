@@ -625,6 +625,79 @@ static void testBluetoothSpeakerAndHaptics() {
 }
 #endif
 
+#ifdef __APPLE__
+// macOS cannot deliver every report over Bluetooth. With an output that takes
+// longer than a block lasts, playback must stay current, never cut a running
+// effect with silence, and spend nothing on blocks nobody can feel.
+static void testBusyBluetooth() {
+    struct SlowOutput final : DualSenseHidOutput {
+        std::mutex mutex;
+        std::vector<std::array<uint8_t, SAXENSE_PCM_BYTES>> blocks;
+        std::vector<Clock::time_point> times;
+        unsigned prepared = 0;
+        size_t preparedAfter = 0;
+        void prepare() override { ++prepared; preparedAfter = blocks.size(); }
+        bool write(const uint8_t* report, size_t size) override {
+            if (size != SAXENSE_REPORT_BYTES) return false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                std::array<uint8_t, SAXENSE_PCM_BYTES> block;
+                memcpy(block.data(), report + 13, block.size());
+                blocks.push_back(block);
+                times.push_back(Clock::now());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            return true;
+        }
+    };
+    const auto silent = [](const std::array<uint8_t, SAXENSE_PCM_BYTES>& block) {
+        return std::all_of(block.begin(), block.end(), [](uint8_t sample) { return sample == 0; });
+    };
+    auto playback = std::make_shared<Playback>();
+    auto output = std::make_unique<SlowOutput>();
+    auto* recorded = output.get();
+    playback->output = std::move(output);
+    playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, 3000);
+    require(playback->converter != nullptr, "busy Bluetooth resampler ready");
+    playback->worker = std::thread([p = playback.get()] { p->run(); });
+    std::array<uint8_t, 960> wave{};
+    const auto send = [&](unsigned from, unsigned to, int16_t left, int16_t right) {
+        for (unsigned i = 0; i < 240; ++i) {
+            MlHapticsWrite16(wave.data() + i * 4, uint16_t(left));
+            MlHapticsWrite16(wave.data() + i * 4 + 2, uint16_t(right));
+        }
+        for (unsigned packet = from; packet < to; ++packet) {
+            playback->receive(packet, wave.data(), 240);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    send(0, 80, 16000, 0);          // 400 ms left only,
+    const auto switched = Clock::now();
+    send(80, 120, 0, 16000);        // 200 ms right only,
+    send(120, 160, 256, 256);       // 200 ms nonzero but far too faint to feel.
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
+    playback->wake.notify_all();
+    playback->worker.join();
+
+    require(recorded->prepared == 1 && recorded->preparedAfter == 0, "controller prepared once, before the first block");
+    size_t first = 0, last = 0, audible = 0;
+    auto rightStarted = Clock::time_point{};
+    for (size_t i = 0; i < recorded->blocks.size(); ++i) {
+        if (silent(recorded->blocks[i])) continue;
+        if (!audible++) first = i;
+        last = i;
+        if (rightStarted == Clock::time_point{} && recorded->blocks[i][1] != 0) rightStarted = recorded->times[i];
+    }
+    require(audible >= 15 && last - first + 1 == audible, "no silence inside a running effect");
+    require(playback->lateBlocks > 0, "a slow link drops blocks instead of delaying them");
+    require(rightStarted != Clock::time_point{} && rightStarted - switched < std::chrono::milliseconds(100),
+            "a slow link does not build up delay");
+    require(playback->faintBlocks >= 5, "faint blocks are not sent");
+    require(recorded->blocks.size() - 1 - last == 2, "an effect ends with one silent block and one idle block");
+}
+#endif
+
 int main(int argc, char** argv) {
     SDL_SetMainReady();
     SDL_Init(SDL_INIT_GAMECONTROLLER);
@@ -644,6 +717,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
         testUsbWorkerRouting();
+#endif
+#ifdef __APPLE__
+        testBusyBluetooth();
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();
