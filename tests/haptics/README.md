@@ -35,7 +35,8 @@ Some sdl2-compat versions invert virtual effect callback return values; that
 check asserts the dispatched bytes, not the virtual driver's return status.
 
 For real playback, use the coordinated Vibeshine and Moonlight builds. Pair the
-DualSense/Edge to the Windows or Linux **client**. On a Windows host, install
+DualSense/Edge to the Windows, Linux or macOS **client** (macOS: Bluetooth
+waveform only, no controller speaker or USB path). On a Windows host, install
 Vibeshine's optional **DualSense USB audio and haptics** component and enable
 **DualSense waveform haptics** for the application, or select **DualSense with
 waveform haptics** (`usbip_ds5`) globally. On a Linux host, select DS5 (or automatic
@@ -48,7 +49,11 @@ controller-arrival capabilities must include `0x8000`. Linux USB connections and
 unsupported clients keep conventional rumble. The game must send native haptic
 PCM to the host virtual controller's audio endpoint. Windows uses its
 built-in HID driver and the exact device path owned by SDL; no controller-name
-matching or virtual Xbox translation is used. A controller hidden from Moonlight
+matching or virtual Xbox translation is used. macOS opens the same IOKit HID
+device as SDL's hidapi (`DevSrvsID:` path), shared rather than seized; if
+GameController owns the pad instead, it uses the one paired Bluetooth DualSense
+of that model, or none. The client log ends each session with the IOKit write
+count and its slowest write. A controller hidden from Moonlight
 by another input mapper will not expose native waveform/trigger support.
 
 Check distinct left/right native effects while moving both sticks and using

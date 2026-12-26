@@ -89,7 +89,9 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
     Session::clSetAdaptiveTriggers,
-#if (defined(Q_OS_LINUX) || defined(Q_OS_WIN)) && SDL_VERSION_ATLEAST(2, 24, 0)
+// A non-null callback makes common-c negotiate ML_FF_HAPTICS_PCM. macOS has
+// the Bluetooth waveform backend but not the controller speaker (below).
+#if (defined(Q_OS_LINUX) || defined(Q_OS_WIN) || defined(Q_OS_MACOS)) && SDL_VERSION_ATLEAST(2, 24, 0)
     DualSenseHaptics::receive,
 #else
     nullptr,

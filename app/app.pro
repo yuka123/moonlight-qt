@@ -178,6 +178,8 @@ macx {
     }
 
     LIBS += -lobjc -framework VideoToolbox -framework AVFoundation -framework CoreVideo -framework CoreGraphics -framework CoreMedia -framework AppKit -framework Metal -framework QuartzCore
+    # DualSense Bluetooth waveform output (streaming/input/dualsensehid.cpp)
+    LIBS += -framework IOKit -framework CoreFoundation
     CONFIG += ffmpeg
 }
 

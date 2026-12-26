@@ -22,7 +22,9 @@
 #include <ControllerHaptics.h>
 #include <ControllerSpeakerPcm.h>
 
-#if (defined(__linux__) || defined(_WIN32) || defined(MOONLIGHT_HAPTICS_TEST)) && SDL_VERSION_ATLEAST(2, 24, 0)
+// macOS gets the Bluetooth waveform (0x32) path only. Its controller speaker
+// (0x36 Opus) and USB audio paths stay compiled out below.
+#if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__) || defined(MOONLIGHT_HAPTICS_TEST)) && SDL_VERSION_ATLEAST(2, 24, 0)
 #include "dualsensehid.h"
 #if defined(__linux__) || defined(_WIN32)
 #include "dualsensebtaudio.h"
