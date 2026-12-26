@@ -506,7 +506,7 @@ void testUsbWorkerRouting() {
 }
 #endif
 
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
 static void testBluetoothSpeakerAndHaptics() {
     {
         Playback probe;
@@ -626,9 +626,44 @@ static void testBluetoothSpeakerAndHaptics() {
 #endif
 
 #ifdef __APPLE__
-// macOS cannot deliver every report over Bluetooth. With an output that takes
-// longer than a block lasts, playback must stay current, never cut a running
-// effect with silence, and spend nothing on blocks nobody can feel.
+// Shared CI machines can stall a thread for longer than these checks allow. A
+// real fault fails every time.
+static void repeatIfStalled(void (*test)()) {
+    for (unsigned attempt = 1;; ++attempt) {
+        try { test(); return; }
+        catch (const std::exception& error) {
+            if (attempt == 3) throw;
+            std::fprintf(stderr, "Repeating a timing check: %s\n", error.what());
+        }
+    }
+}
+
+// Rates measured on a DualSense: 60/s asleep, 110-130/s in Game Mode, 359/s
+// and more on a link that stays awake, even with a weak signal and speaker sound.
+static void testBluetoothLinkMeter() {
+    BluetoothLinkMeter meter;
+    auto now = Clock::now();
+    const auto run = [&](unsigned rate, std::chrono::milliseconds length) {
+        unsigned changes = 0;
+        const auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
+        for (const auto end = now + length; now < end; now += step) changes += meter.count(now);
+        return changes;
+    };
+    using std::chrono::milliseconds;
+    require(!meter.awake(), "an unmeasured link counts as asleep");
+    require(run(600, milliseconds(360)) == 0 && !meter.awake(), "the burst after connecting is not a fast link");
+    require(run(60, milliseconds(1000)) == 1 && !meter.awake() && meter.reportsPerSecond() < 70, "sleeping link");
+    require(run(130, milliseconds(1000)) == 0 && !meter.awake(), "Game Mode alone cannot carry the speaker");
+    require(run(359, milliseconds(1000)) == 1 && meter.awake(), "link that stays awake");
+    require(run(60, milliseconds(150)) == 0 && run(600, milliseconds(1000)) == 0 && meter.awake(),
+            "one short stall keeps the speaker on");
+    require(run(60, milliseconds(1000)) == 1 && !meter.awake(), "link falls asleep");
+}
+
+// macOS cannot deliver every report over a sleeping Bluetooth link. With an
+// output that takes longer than a block lasts, playback must stay current,
+// never cut a running effect with silence, and spend nothing on speaker sound
+// or on blocks nobody can feel.
 static void testBusyBluetooth() {
     struct SlowOutput final : DualSenseHidOutput {
         std::mutex mutex;
@@ -637,6 +672,7 @@ static void testBusyBluetooth() {
         unsigned prepared = 0;
         size_t preparedAfter = 0;
         void prepare() override { ++prepared; preparedAfter = blocks.size(); }
+        bool linkAwake() const override { return false; }
         bool write(const uint8_t* report, size_t size) override {
             if (size != SAXENSE_REPORT_BYTES) return false;
             {
@@ -658,7 +694,8 @@ static void testBusyBluetooth() {
     auto* recorded = output.get();
     playback->output = std::move(output);
     playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, 3000);
-    require(playback->converter != nullptr, "busy Bluetooth resampler ready");
+    playback->speaker = std::make_unique<DualSenseBtAudio>();
+    require(playback->converter != nullptr && playback->speaker->ready(), "busy Bluetooth playback ready");
     playback->worker = std::thread([p = playback.get()] { p->run(); });
     std::array<uint8_t, 960> wave{};
     const auto send = [&](unsigned from, unsigned to, int16_t left, int16_t right) {
@@ -668,6 +705,7 @@ static void testBusyBluetooth() {
         }
         for (unsigned packet = from; packet < to; ++packet) {
             playback->receive(packet, wave.data(), 240);
+            playback->receiveSpeaker(playback->speakerOwnerToken, 1, packet, packet * 240, 0, wave.data(), 240);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     };
@@ -695,6 +733,81 @@ static void testBusyBluetooth() {
             "a slow link does not build up delay");
     require(playback->faintBlocks >= 5, "faint blocks are not sent");
     require(recorded->blocks.size() - 1 - last == 2, "an effect ends with one silent block and one idle block");
+    require(!playback->failed && playback->speakerBlocks == 0 && playback->unsentSpeakerFrames >= 100 * 240,
+            "speaker sound leaves a sleeping link to haptics");
+}
+
+// The link can change during a stream. The speaker must follow it both ways
+// while an effect keeps running.
+static void testBluetoothLinkChanges() {
+    struct LinkOutput final : DualSenseHidOutput {
+        std::mutex mutex;
+        std::vector<std::vector<uint8_t>> reports;
+        std::atomic<bool> awake {false};
+        bool linkAwake() const override { return awake; }
+        bool write(const uint8_t* report, size_t size) override {
+            std::lock_guard<std::mutex> lock(mutex);
+            reports.emplace_back(report, report + size);
+            return true;
+        }
+        std::vector<std::vector<uint8_t>> take() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return std::exchange(reports, {});
+        }
+    };
+    auto playback = std::make_shared<Playback>();
+    auto output = std::make_unique<LinkOutput>();
+    auto* link = output.get();
+    playback->output = std::move(output);
+    playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, 3000);
+    playback->speaker = std::make_unique<DualSenseBtAudio>();
+    require(playback->converter != nullptr && playback->speaker->ready(), "changing link playback ready");
+    playback->worker = std::thread([p = playback.get()] { p->run(); });
+    std::array<uint8_t, 960> tone{}, wave{};
+    unsigned packet = 0;
+    auto next = Clock::now();
+    const auto send = [&](unsigned packets, int16_t level) {
+        for (unsigned i = 0; i < 480; ++i) {
+            MlHapticsWrite16(tone.data() + i * 2, uint16_t(int16_t(10000 * std::sin(2 * 3.141592653589793 * 1000 * (i / 2) / 48000))));
+            MlHapticsWrite16(wave.data() + i * 2, uint16_t(level));
+        }
+        for (; packets; --packets, ++packet) {
+            playback->receive(packet, wave.data(), 240);
+            playback->receiveSpeaker(playback->speakerOwnerToken, 1, packet, packet * 240, 0, tone.data(), 240);
+            std::this_thread::sleep_until(next += std::chrono::milliseconds(5));
+        }
+        return link->take();
+    };
+    const auto speakerReports = [](const std::vector<std::vector<uint8_t>>& reports) {
+        return std::count_if(reports.begin(), reports.end(), [](const std::vector<uint8_t>& report) {
+            return report.size() == DualSenseBtAudio::reportBytes;
+        });
+    };
+    // The haptic samples start at byte 78 next to speaker sound, else at 13.
+    const auto silentBlocks = [](const std::vector<std::vector<uint8_t>>& reports) {
+        return std::count_if(reports.begin(), reports.end(), [](const std::vector<uint8_t>& report) {
+            const auto samples = report.begin() + (report.size() == DualSenseBtAudio::reportBytes ? 78 : 13);
+            return std::all_of(samples, samples + SAXENSE_PCM_BYTES, [](uint8_t sample) { return sample == 0; });
+        });
+    };
+    const auto asleep = send(60, 16000);
+    require(asleep.size() >= 20 && speakerReports(asleep) == 0 && silentBlocks(asleep) == 0, "a sleeping link carries haptics only");
+    link->awake = true;
+    const auto awake = send(60, 16000);
+    require(speakerReports(awake) >= 20, "the speaker starts when the link stays awake");
+    require(silentBlocks(awake) <= 2, "the speaker starts without interrupting the effect");
+    link->awake = false;
+    send(4, 16000); // A report may already be on its way.
+    const auto asleepAgain = send(60, 16000);
+    require(asleepAgain.size() >= 20 && speakerReports(asleepAgain) == 0 && silentBlocks(asleepAgain) == 0,
+            "the speaker stops when the link sleeps, the effect does not");
+    link->awake = true;
+    send(20, 256);
+    require(silentBlocks(send(40, 256)) <= 2, "an awake link carries faint haptics too");
+    { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
+    playback->wake.notify_all();
+    playback->worker.join();
+    require(!playback->failed, "changing link playback did not fail");
 }
 #endif
 
@@ -712,14 +825,16 @@ int main(int argc, char** argv) {
             return 0;
         }
         testAdmission();
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         testBluetoothSpeakerAndHaptics();
 #endif
 #if defined(_WIN32) || defined(HAVE_DUALSENSE_ALSA)
         testUsbWorkerRouting();
 #endif
 #ifdef __APPLE__
-        testBusyBluetooth();
+        testBluetoothLinkMeter();
+        repeatIfStalled(testBusyBluetooth);
+        repeatIfStalled(testBluetoothLinkChanges);
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();

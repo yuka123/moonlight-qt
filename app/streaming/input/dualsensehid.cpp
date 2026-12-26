@@ -32,6 +32,8 @@ extern "C" {
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
+#include <vector>
 #endif
 
 namespace {
@@ -105,8 +107,15 @@ public:
     uint64_t reports = 0, slowReports = 0, rejected = 0;
     std::chrono::steady_clock::duration longest {};
     std::chrono::steady_clock::time_point fullPowerAt {};
+    struct LinkWatch {
+        BluetoothLinkMeter meter;
+        unsigned changes = 0;
+        std::vector<uint8_t> input;
+    };
+    LinkWatch* link = nullptr;
 
     bool supportsReport(size_t size) const override { return size <= size_t(maxOutput); }
+    bool linkAwake() const override { return link && link->meter.awake(); }
 
     ~MacHidOutput() override {
         if (reports)
@@ -116,8 +125,39 @@ public:
                         std::chrono::duration<double, std::milli>(longest).count(),
                         (unsigned long long)slowReports,
                         std::chrono::duration<double, std::milli>(reportPeriod).count());
+        // An activated device may only be released by its cancel handler.
+        if (link) { IOHIDDeviceCancel(device); return; }
         if (opened) IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
         if (device) CFRelease(device);
+    }
+
+    static void inputArrived(void* context, IOReturn result, void*, IOHIDReportType, uint32_t, uint8_t*, CFIndex) {
+        auto* watch = static_cast<LinkWatch*>(context);
+        if (result != kIOReturnSuccess || !watch->meter.count(BluetoothLinkMeter::Clock::now())) return;
+        if (++watch->changes > 20) return; // A link on the edge must not flood the log.
+        const bool awake = watch->meter.awake();
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DualSense Bluetooth link %s (%u input reports/s): controller speaker %s",
+                    awake ? "stays awake" : "sleeps between polls", watch->meter.reportsPerSecond(),
+                    awake ? "on" : "off, haptics only");
+    }
+
+    // Counts input reports on a private queue; SDL still receives all of them.
+    // Without the count, linkAwake() stays false and only haptics are sent.
+    void watchLink(size_t reportSize) {
+        const dispatch_queue_t queue = dispatch_queue_create("moonlight.dualsense.link", DISPATCH_QUEUE_SERIAL);
+        if (!queue) return;
+        LinkWatch* const watch = link = new LinkWatch;
+        watch->input.resize(reportSize);
+        const IOHIDDeviceRef watched = device;
+        IOHIDDeviceRegisterInputReportCallback(watched, watch->input.data(), CFIndex(reportSize), inputArrived, watch);
+        IOHIDDeviceSetDispatchQueue(watched, queue);
+        IOHIDDeviceSetCancelHandler(watched, ^{
+            IOHIDDeviceClose(watched, kIOHIDOptionsTypeNone);
+            CFRelease(watched);
+            dispatch_release(queue);
+            delete watch;
+        });
+        IOHIDDeviceActivate(watched);
     }
 
     IOReturn submit(const uint8_t* report, size_t size) {
@@ -269,6 +309,9 @@ std::unique_ptr<DualSenseHidOutput> openMacOutput(const char* path, uint16_t pro
         return nullptr;
     }
     output->opened = true;
+    long long maxInput = 0;
+    if (numberProperty(output->device, CFSTR(kIOHIDMaxInputReportSizeKey), maxInput) &&
+        maxInput > 0 && maxInput <= 4096) output->watchLink(size_t(maxInput));
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DualSense waveform output uses IOKit (%s, output reports up to %lld bytes)",
                 path ? "SDL HIDAPI device" : "only DualSense connected", output->maxOutput);
     return output;

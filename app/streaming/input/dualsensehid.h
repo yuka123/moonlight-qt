@@ -4,6 +4,48 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#ifdef __APPLE__
+#include <atomic>
+#include <chrono>
+
+// macOS lets a gamepad's Bluetooth link sleep between polls every 15 ms, or
+// 7.5 ms in Game Mode. The pad then sends about 60-130 input reports/s, and
+// speaker audio does not fit through. On a link that stays awake it sends
+// 350-650/s. Counting input tells the two apart without extra traffic.
+class BluetoothLinkMeter {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto window = std::chrono::milliseconds(200);
+    static constexpr unsigned awakeRate = 200;
+    static constexpr unsigned windowsToChange = 3;
+
+    // Call for every input report. True when the verdict changed. That takes
+    // several windows in a row: every new connection is awake for its first
+    // 0.4 s, and one radio stall must not cut the sound.
+    bool count(Clock::time_point now) {
+        if (started == Clock::time_point{}) { started = now; return false; }
+        ++reports;
+        if (now - started < window) return false;
+        rate = unsigned(reports / std::chrono::duration<double>(now - started).count());
+        started = now;
+        reports = 0;
+        const int verdict = rate >= awakeRate;
+        if (verdict == state) { windows = 0; return false; }
+        if (++windows < windowsToChange) return false;
+        windows = 0;
+        state = verdict;
+        return true;
+    }
+    bool awake() const { return state == 1; }
+    unsigned reportsPerSecond() const { return rate; }
+
+private:
+    Clock::time_point started {};
+    unsigned reports = 0, windows = 0;
+    std::atomic<unsigned> rate {0};
+    std::atomic<int> state {-1}; // Unknown counts as asleep.
+};
+#endif
 
 // Output-only handle for the exact controller opened by SDL. Input and ordinary
 // effects stay with SDL. Implementations must not leave asynchronous writes
@@ -19,6 +61,8 @@ public:
 #ifdef __APPLE__
     // Called before a waveform starts, on the thread that calls write().
     virtual void prepare() {}
+    // False while the link cannot carry speaker audio next to haptics.
+    virtual bool linkAwake() const { return true; }
 #endif
 };
 

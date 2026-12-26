@@ -22,11 +22,10 @@
 #include <ControllerHaptics.h>
 #include <ControllerSpeakerPcm.h>
 
-// macOS gets the Bluetooth waveform (0x32) path only. Its controller speaker
-// (0x36 Opus) and USB audio paths stay compiled out below.
+// macOS gets the Bluetooth path only; its USB audio path stays compiled out.
 #if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__) || defined(MOONLIGHT_HAPTICS_TEST)) && SDL_VERSION_ATLEAST(2, 24, 0)
 #include "dualsensehid.h"
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
 #include "dualsensebtaudio.h"
 #endif
 #include "../../../third-party/saxense/packet.h"
@@ -239,18 +238,20 @@ struct Playback final : Backend {
     SDL_AudioStream* converter = nullptr;
     std::condition_variable wake;
     std::thread worker;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     std::unique_ptr<DualSenseBtAudio> speaker;
     uint8_t firstReportSequence = 0;
     bool speakerOutputReady() const override { return speaker && speaker->ready(); }
     bool dropIdleSpeakerSilence() const override { return true; }
 #endif
 #ifdef __APPLE__
-    // macOS gives a DualSense one small Bluetooth packet every 15 ms (7.5 ms in
-    // Game Mode) and a waveform report needs two, so the link cannot carry all
-    // 94 reports/s. Spend it only on blocks that can be felt.
+    // Unless the link stays awake, macOS gives a DualSense one small Bluetooth
+    // packet every 15 ms (7.5 ms in Game Mode) and a waveform report needs two.
+    // That cannot carry all 94 reports/s, so spend it only on blocks that can
+    // be felt. Awake, everything is sent, as on Windows and Linux.
     static constexpr int faintPeak = 3; // of 127
     uint64_t sentBlocks = 0, faintBlocks = 0, lateBlocks = 0;
+    uint64_t speakerBlocks = 0, unsentSpeakerFrames = 0;
     bool motorsMoving = false;
 
     // Keep at most the newest two whole blocks (21 ms) after a slow write.
@@ -270,10 +271,12 @@ struct Playback final : Backend {
         if (worker.joinable()) worker.join();
         if (converter) SDL_FreeAudioStream(converter);
 #ifdef __APPLE__
-        if (sentBlocks)
+        if (sentBlocks || unsentSpeakerFrames)
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "DualSense waveform blocks: %llu sent, %llu too faint to feel, %llu dropped because Bluetooth was busy",
-                        (unsigned long long)sentBlocks, (unsigned long long)faintBlocks, (unsigned long long)lateBlocks);
+                        "DualSense blocks: %llu sent (%llu with speaker sound), %llu too faint to feel, %llu dropped because Bluetooth was busy; "
+                        "%llu ms of speaker sound not sent because the link sleeps",
+                        (unsigned long long)sentBlocks, (unsigned long long)speakerBlocks, (unsigned long long)faintBlocks,
+                        (unsigned long long)lateBlocks, (unsigned long long)unsentSpeakerFrames / 48);
 #endif
     }
 
@@ -282,7 +285,7 @@ struct Playback final : Backend {
     bool write(uint8_t sequence, const uint8_t* samples) {
         uint8_t report[SAXENSE_REPORT_BYTES];
         saxense_packet(report, sequence, samples);
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         if (speaker) {
             // Speaker and haptics share one Bluetooth audio-session sequence.
             report[1] = uint8_t((sequence & 15) << 4);
@@ -294,14 +297,14 @@ struct Playback final : Backend {
 
     void run() {
         uint8_t sequence = 0;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         sequence = firstReportSequence;
         uint8_t audioSequence = firstReportSequence;
 #endif
         uint32_t expected = 0;
         bool haveSequence = false;
         bool active = false;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         std::deque<int16_t> speakerFifo;
         uint64_t speakerOwner = speakerOwnerToken.load();
         auto speakerLastNonzero = Clock::time_point{};
@@ -329,7 +332,7 @@ struct Playback final : Backend {
                 lock.lock();
                 waveformMode = true;
             }
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
             if (speakerOwner != speakerOwnerToken.load()) {
                 speakerOwner = speakerOwnerToken.load();
                 speakerFifo.clear();
@@ -337,6 +340,20 @@ struct Playback final : Backend {
                 speakerFirstNonzero = {};
                 speakerPrimed = false;
             }
+#ifdef __APPLE__
+            // A sleeping link cannot carry speaker reports; keep it for haptics.
+            const bool linkAwake = output->linkAwake();
+            if (!linkAwake) {
+                for (const auto& chunk : speakerQueue)
+                    if (std::any_of(chunk.pcm.begin(), chunk.pcm.begin() + chunk.frames * ML_SPEAKER_PCM_FRAME_BYTES,
+                                    [](uint8_t value) { return value != 0; })) unsentSpeakerFrames += chunk.frames;
+                speakerQueue.clear();
+                speakerFifo.clear();
+                speakerLastNonzero = {};
+                speakerFirstNonzero = {};
+                speakerPrimed = false;
+            }
+#endif
             while (!speakerQueue.empty()) {
                 auto chunk = speakerQueue.front();
                 speakerQueue.pop_front();
@@ -390,14 +407,7 @@ struct Playback final : Backend {
                 continue;
             }
 #ifdef __APPLE__
-            // Between two network packets there is nothing to play yet. Wait
-            // for the next one instead of cutting the effect with silence.
-            if (now - lastNonzero <= idleTimeout &&
-                SDL_AudioStreamAvailable(converter) < SAXENSE_PCM_BYTES) {
-                wake.wait_until(lock, lastNonzero + idleTimeout + std::chrono::milliseconds(1),
-                                [&] { return stopped || !queue.empty(); });
-                continue;
-            }
+            const bool starved = SDL_AudioStreamAvailable(converter) < SAXENSE_PCM_BYTES;
 #endif
             uint8_t samples[SAXENSE_PCM_BYTES] {};
             if (SDL_AudioStreamAvailable(converter) >= SAXENSE_PCM_BYTES &&
@@ -411,7 +421,7 @@ struct Playback final : Backend {
                 memset(samples, 0, sizeof(samples));
                 waveformMode = false; haveSequence = false;
             }
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
             const bool speakerPending = speaker && speakerLastNonzero != Clock::time_point{} &&
                 now - speakerLastNonzero <= std::chrono::milliseconds(80);
             if (speakerPending && !speakerPrimed &&
@@ -440,19 +450,31 @@ struct Playback final : Backend {
 #endif
 #ifdef __APPLE__
             if (!hapticsIdle) {
+                if (starved && !speakerActive) {
+                    // Between two network packets there is nothing to play yet.
+                    // Wait instead of cutting the effect with silence. Speaker
+                    // reports have their own clock and do not wait.
+                    wake.wait_until(lock, speakerPending ? now + std::chrono::milliseconds(5)
+                                                         : lastNonzero + idleTimeout + std::chrono::milliseconds(1),
+                                    [&] { return stopped || !queue.empty() || !speakerQueue.empty(); });
+                    continue;
+                }
                 const bool faint = std::all_of(samples, samples + sizeof(samples), [](uint8_t sample) {
                     return std::abs(int(int8_t(sample))) <= faintPeak;
                 });
-                if (faint && !motorsMoving) { ++faintBlocks; continue; }
-                // One silent block ends an effect; the idle block below repeats it.
-                if (faint) memset(samples, 0, sizeof(samples));
+                if (faint && !linkAwake) {
+                    if (!motorsMoving) { ++faintBlocks; continue; }
+                    // One silent block ends an effect; the idle block repeats it.
+                    memset(samples, 0, sizeof(samples));
+                }
                 motorsMoving = !faint;
             } else motorsMoving = false;
-            sentBlocks += includeHaptics;
+            sentBlocks += includeHaptics || speakerActive;
+            speakerBlocks += speakerActive;
 #endif
             lock.unlock();
             bool success = true;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
             if (speakerActive) {
                 success = submitSpeakerFrame(outputOwner, [&](bool validOwner) {
                     if (!validOwner) return !includeHaptics || write(sequence++, samples);
@@ -1030,7 +1052,7 @@ bool DualSenseHaptics::attach(unsigned slot, SDL_GameController* controller) {
     if (!playback->output) return false;
     playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, SAXENSE_RATE);
     if (!playback->converter) return false;
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     auto speaker = std::make_unique<DualSenseBtAudio>();
     if (speaker->ready() && playback->output->supportsReport(DualSenseBtAudio::reportBytes)) {
         // Probe the full speaker report with a silent frame. Some HID

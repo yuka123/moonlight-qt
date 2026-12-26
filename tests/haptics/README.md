@@ -36,7 +36,7 @@ check asserts the dispatched bytes, not the virtual driver's return status.
 
 For real playback, use the coordinated Vibeshine and Moonlight builds. Pair the
 DualSense/Edge to the Windows, Linux or macOS **client** (macOS: Bluetooth
-waveform only, no controller speaker or USB path). On a Windows host, install
+only; the controller speaker also needs a link that stays awake, see below). On a Windows host, install
 Vibeshine's optional **DualSense USB audio and haptics** component and enable
 **DualSense waveform haptics** for the application, or select **DualSense with
 waveform haptics** (`usbip_ds5`) globally. On a Linux host, select DS5 (or automatic
@@ -55,11 +55,17 @@ GameController owns the pad instead, it is used only when it is the one DualSens
 connected. SDL hides the input-category `backend ready` line by default, so on
 macOS look for `DualSense waveform output uses IOKit`. The log ends each session
 that played haptics with the IOKit write count, its slowest write, and how many blocks
-were sent, too faint to feel, or dropped because Bluetooth was busy. macOS gives
-the pad one small packet every 15 ms, or 7.5 ms while Game Mode is on, so
-continuous haptics lose about two blocks in three without Game Mode and one in
-three with it. The client also asks the pad for full motor power, which macOS
-lowers when the pad connects. A controller hidden from Moonlight
+were sent, too faint to feel, or dropped because Bluetooth was busy. macOS lets
+the pad's link sleep between polls and gives it one small packet every 15 ms, or
+7.5 ms while Game Mode is on, so continuous haptics lose about two blocks in
+three without Game Mode and one in three with it. Controller speaker sound does
+not fit through such a link at all. The client counts the pad's input reports to
+tell (60-130/s asleep, 350/s and more awake) and logs `DualSense Bluetooth link
+sleeps between polls` or `stays awake` on every change: asleep, it sends only
+haptics that can be felt; awake, it sends the speaker and every haptic block
+together, as on Windows and Linux. macOS itself decides which one the pad gets.
+The client also asks the pad for full motor power, which macOS lowers when the
+pad connects. A controller hidden from Moonlight
 by another input mapper will not expose native waveform/trigger support.
 
 Check distinct left/right native effects while moving both sticks and using
