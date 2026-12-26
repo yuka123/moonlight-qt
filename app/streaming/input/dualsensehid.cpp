@@ -91,7 +91,9 @@ public:
 };
 #elif defined(__APPLE__)
 // IOHIDDeviceSetReport is synchronous. Its cost is logged when the backend
-// closes, so slow Bluetooth submissions show up in the client log.
+// closes, so slow Bluetooth submissions show up in the client log. SDL hides
+// input-category messages below error level by default, so these lines use the
+// application category.
 constexpr auto reportPeriod = std::chrono::nanoseconds(32000000000LL / SAXENSE_RATE);
 
 class MacHidOutput final : public DualSenseHidOutput {
@@ -107,7 +109,7 @@ public:
 
     ~MacHidOutput() override {
         if (reports)
-            SDL_LogInfo(SDL_LOG_CATEGORY_INPUT,
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "DualSense waveform output (IOKit): %llu reports, %llu rejected, longest write %.2f ms, %llu slower than %.2f ms",
                         (unsigned long long)reports, (unsigned long long)rejected,
                         std::chrono::duration<double, std::milli>(longest).count(),
@@ -129,7 +131,7 @@ public:
         longest = std::max(longest, elapsed);
         if (elapsed > reportPeriod) ++slowReports;
         if (result != kIOReturnSuccess && rejected++ == 0)
-            SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "DualSense waveform report 0x%02x rejected by IOKit (0x%08x)",
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "DualSense waveform report 0x%02x rejected by IOKit (0x%08x)",
                         report[0], unsigned(result));
         return result;
     }
@@ -139,8 +141,10 @@ public:
         if (result == kIOReturnSuccess) { consecutiveFailures = 0; return true; }
         // A removed controller fails at once. Other rejections drop one report,
         // like EAGAIN on Linux, unless they persist for about 170 ms.
-        return result != kIOReturnNoDevice && result != kIOReturnNotAttached &&
-               ++consecutiveFailures < 16;
+        if (result != kIOReturnNoDevice && result != kIOReturnNotAttached &&
+            ++consecutiveFailures < 16) return true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "DualSense waveform output stopped (IOKit 0x%08x)", unsigned(result));
+        return false;
     }
 
     bool configure(const uint8_t* report, size_t size) override {
@@ -154,28 +158,28 @@ bool numberProperty(IOHIDDeviceRef device, CFStringRef key, long long& value) {
            CFNumberGetValue(static_cast<CFNumberRef>(property), kCFNumberLongLongType, &value);
 }
 
-// The checks Windows and Linux make: Sony and this controller's product,
-// Bluetooth (USB is rejected), the gamepad collection and room for 0x32.
-IOHIDDeviceRef createBluetoothDevice(io_service_t service, uint16_t product, long long& maxOutput) {
-    IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
-    if (!device) return nullptr;
-    long long vendor = 0, id = 0, page = 0, usage = 0;
+// A DualSense or DualSense Edge, on its gamepad collection.
+bool isDualSense(IOHIDDeviceRef device, long long& product) {
+    long long vendor = 0, page = 0, usage = 0;
+    return numberProperty(device, CFSTR(kIOHIDVendorIDKey), vendor) && vendor == 0x054c &&
+           numberProperty(device, CFSTR(kIOHIDProductIDKey), product) &&
+           (product == 0x0ce6 || product == 0x0df2) &&
+           numberProperty(device, CFSTR(kIOHIDPrimaryUsagePageKey), page) && page == 1 &&
+           numberProperty(device, CFSTR(kIOHIDPrimaryUsageKey), usage) && usage == 5;
+}
+
+// Bluetooth (USB is rejected, as on Windows and Linux) with room for 0x32.
+bool carriesWaveform(IOHIDDeviceRef device, long long& maxOutput) {
     const CFTypeRef transport = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDTransportKey));
-    if (numberProperty(device, CFSTR(kIOHIDVendorIDKey), vendor) && vendor == 0x054c &&
-        numberProperty(device, CFSTR(kIOHIDProductIDKey), id) && id == product &&
-        numberProperty(device, CFSTR(kIOHIDPrimaryUsagePageKey), page) && page == 1 &&
-        numberProperty(device, CFSTR(kIOHIDPrimaryUsageKey), usage) && usage == 5 &&
-        transport && CFGetTypeID(transport) == CFStringGetTypeID() &&
-        // "Bluetooth" or "BluetoothLowEnergy", matched as SDL's hidapi does.
-        CFStringHasPrefix(static_cast<CFStringRef>(transport), CFSTR(kIOHIDTransportBluetoothValue)) &&
-        numberProperty(device, CFSTR(kIOHIDMaxOutputReportSizeKey), maxOutput) &&
-        maxOutput >= SAXENSE_REPORT_BYTES && maxOutput <= 4096) return device;
-    CFRelease(device);
-    return nullptr;
+    return transport && CFGetTypeID(transport) == CFStringGetTypeID() &&
+           // "Bluetooth" or "BluetoothLowEnergy", matched as SDL's hidapi does.
+           CFStringHasPrefix(static_cast<CFStringRef>(transport), CFSTR(kIOHIDTransportBluetoothValue)) &&
+           numberProperty(device, CFSTR(kIOHIDMaxOutputReportSizeKey), maxOutput) &&
+           maxOutput >= SAXENSE_REPORT_BYTES && maxOutput <= 4096;
 }
 
 // SDL's macOS hidapi names a device "DevSrvsID:<IORegistry entry ID>".
-IOHIDDeviceRef deviceForPath(const char* path, uint16_t product, long long& maxOutput) {
+IOHIDDeviceRef deviceForPath(const char* path, uint16_t expectedProduct, long long& maxOutput) {
     static constexpr char prefix[] = "DevSrvsID:";
     if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) return nullptr;
     const char* digits = path + sizeof(prefix) - 1;
@@ -185,37 +189,42 @@ IOHIDDeviceRef deviceForPath(const char* path, uint16_t product, long long& maxO
     if (end == digits || *end || errno) return nullptr;
     const io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(entry));
     if (!service) return nullptr;
-    IOHIDDeviceRef device = createBluetoothDevice(service, product, maxOutput);
+    IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
     IOObjectRelease(service);
-    return device;
+    long long product = 0;
+    if (device && isDualSense(device, product) && product == expectedProduct &&
+        carriesWaveform(device, maxOutput)) return device;
+    if (device) CFRelease(device);
+    return nullptr;
 }
 
 // No HID path: the GameController or IOKit joystick driver owns the pad, not
-// SDL's HIDAPI. Use it only when it is the one Bluetooth pad of this model.
-IOHIDDeviceRef onlyBluetoothDevice(uint16_t product, long long& maxOutput) {
+// SDL's HIDAPI, so nothing says which HID device it is. GameController also
+// reports an Edge as a plain DualSense. Use the pad only when it is the one
+// DualSense connected on any transport; otherwise a USB pad's slot could
+// drive another player's Bluetooth pad.
+IOHIDDeviceRef onlyDualSense(long long& maxOutput) {
     CFMutableDictionaryRef matching = IOServiceMatching(kIOHIDDeviceKey);
     if (!matching) return nullptr;
-    const int ids[] = {0x054c, product};
-    for (int i = 0; i < 2; ++i) {
-        if (const CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ids[i])) {
-            CFDictionarySetValue(matching, i ? CFSTR(kIOHIDProductIDKey) : CFSTR(kIOHIDVendorIDKey), number);
-            CFRelease(number);
-        }
+    const int sony = 0x054c;
+    if (const CFNumberRef vendor = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sony)) {
+        CFDictionarySetValue(matching, CFSTR(kIOHIDVendorIDKey), vendor);
+        CFRelease(vendor);
     }
     io_iterator_t services = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &services) != KERN_SUCCESS) return nullptr;
     IOHIDDeviceRef found = nullptr;
-    unsigned matches = 0;
+    unsigned pads = 0;
     while (const io_service_t service = IOIteratorNext(services)) {
-        long long size = 0;
-        if (IOHIDDeviceRef device = createBluetoothDevice(service, product, size)) {
-            if (matches++ == 0) { found = device; maxOutput = size; }
-            else CFRelease(device);
-        }
+        IOHIDDeviceRef device = IOHIDDeviceCreate(kCFAllocatorDefault, service);
         IOObjectRelease(service);
+        if (!device) continue;
+        long long product = 0;
+        if (isDualSense(device, product) && ++pads == 1 && carriesWaveform(device, maxOutput)) found = device;
+        else CFRelease(device);
     }
     IOObjectRelease(services);
-    if (matches == 1) return found;
+    if (pads == 1) return found;
     if (found) CFRelease(found);
     return nullptr;
 }
@@ -223,21 +232,21 @@ IOHIDDeviceRef onlyBluetoothDevice(uint16_t product, long long& maxOutput) {
 std::unique_ptr<DualSenseHidOutput> openMacOutput(const char* path, uint16_t product) {
     auto output = std::make_unique<MacHidOutput>();
     output->device = path ? deviceForPath(path, product, output->maxOutput)
-                          : onlyBluetoothDevice(product, output->maxOutput);
+                          : onlyDualSense(output->maxOutput);
     if (!output->device) {
-        SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "No DualSense Bluetooth waveform output for this controller (%s)",
-                    path ? path : "no HID path and not the only Bluetooth DualSense");
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "No DualSense Bluetooth waveform output for this controller (%s)",
+                    path ? path : "no HID path, and not a lone Bluetooth DualSense");
         return nullptr;
     }
     // Shared, not seized: SDL keeps its own handle for input and effects.
     const IOReturn result = IOHIDDeviceOpen(output->device, kIOHIDOptionsTypeNone);
     if (result != kIOReturnSuccess) {
-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Cannot open DualSense waveform output (IOKit 0x%08x)", unsigned(result));
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Cannot open DualSense waveform output (IOKit 0x%08x)", unsigned(result));
         return nullptr;
     }
     output->opened = true;
-    SDL_LogInfo(SDL_LOG_CATEGORY_INPUT, "DualSense waveform output uses IOKit (%s, output reports up to %lld bytes)",
-                path ? "SDL HIDAPI device" : "only Bluetooth DualSense", output->maxOutput);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DualSense waveform output uses IOKit (%s, output reports up to %lld bytes)",
+                path ? "SDL HIDAPI device" : "only DualSense connected", output->maxOutput);
     return output;
 }
 #endif
@@ -251,7 +260,7 @@ std::unique_ptr<DualSenseHidOutput> openDualSenseBluetoothOutput(SDL_GameControl
          SDL_GameControllerGetProduct(controller) != 0x0df2)) return nullptr;
     const char* path = SDL_GameControllerPath(controller);
 #ifdef __APPLE__
-    // A missing path is not fatal here; see onlyBluetoothDevice().
+    // A missing path is not fatal here; see onlyDualSense().
     return openMacOutput(path, SDL_GameControllerGetProduct(controller));
 #else
     if (!path) return nullptr;

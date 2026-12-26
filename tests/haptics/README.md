@@ -51,9 +51,10 @@ PCM to the host virtual controller's audio endpoint. Windows uses its
 built-in HID driver and the exact device path owned by SDL; no controller-name
 matching or virtual Xbox translation is used. macOS opens the same IOKit HID
 device as SDL's hidapi (`DevSrvsID:` path), shared rather than seized; if
-GameController owns the pad instead, it uses the one paired Bluetooth DualSense
-of that model, or none. The client log ends each session with the IOKit write
-count and its slowest write. A controller hidden from Moonlight
+GameController owns the pad instead, it is used only when it is the one DualSense
+connected. SDL hides the input-category `backend ready` line by default, so on
+macOS look for `DualSense waveform output uses IOKit`. The log ends each session
+that played haptics with the IOKit write count and its slowest write. A controller hidden from Moonlight
 by another input mapper will not expose native waveform/trigger support.
 
 Check distinct left/right native effects while moving both sticks and using
