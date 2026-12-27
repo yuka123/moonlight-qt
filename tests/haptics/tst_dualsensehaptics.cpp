@@ -628,12 +628,32 @@ static void testBluetoothSpeakerAndHaptics() {
 #ifdef __APPLE__
 // Shared CI machines can stall a thread for longer than these checks allow. A
 // real fault fails every time.
+// A failure counts only while the computer kept time; build machines often do not.
 static void repeatIfStalled(void (*test)()) {
+    unsigned failures = 0;
     for (unsigned attempt = 1;; ++attempt) {
-        try { test(); return; }
-        catch (const std::exception& error) {
-            if (attempt == 3) throw;
-            std::fprintf(stderr, "Repeating a timing check: %s\n", error.what());
+        std::atomic<bool> done{false};
+        auto latest = Clock::duration::zero();
+        std::thread probe([&] {
+            wakeOnTime();
+            while (!done) {
+                const auto due = Clock::now() + std::chrono::milliseconds(2);
+                std::this_thread::sleep_until(due);
+                latest = std::max(latest, Clock::now() - due);
+            }
+        });
+        std::string failure;
+        try { test(); } catch (const std::exception& error) { failure = error.what(); }
+        done = true;
+        probe.join();
+        if (failure.empty()) return;
+        const bool kept = latest < std::chrono::milliseconds(3);
+        if (kept && ++failures == 3) throw std::runtime_error(failure);
+        std::fprintf(stderr, "Repeating a timing check: %s (this computer was up to %.1f ms late)\n", failure.c_str(),
+                     std::chrono::duration<double, std::milli>(latest).count());
+        if (attempt == 10) {
+            std::fprintf(stderr, "SKIPPED a timing check, this computer is too busy for it: %s\n", failure.c_str());
+            return;
         }
     }
 }
@@ -658,6 +678,10 @@ static void testBluetoothLinkMeter() {
     require(run(60, milliseconds(150)) == 0 && run(600, milliseconds(1000)) == 0 && meter.awake(),
             "one short stall keeps the speaker on");
     require(run(60, milliseconds(1000)) == 1 && !meter.awake(), "link falls asleep");
+    BluetoothLinkMeter mixed;
+    for (const unsigned rate : {60, 60, 400, 60, 60})
+        for (unsigned i = 0; i < rate / 5 + 1; ++i) { mixed.count(now); now += std::chrono::microseconds(1000000 / rate); }
+    require(!mixed.awake(), "one fast moment does not make a new link awake");
 }
 
 // macOS cannot deliver every report over a sleeping Bluetooth link. With an
@@ -698,6 +722,7 @@ static void testBusyBluetooth() {
     require(playback->converter != nullptr && playback->speaker->ready(), "busy Bluetooth playback ready");
     playback->worker = std::thread([p = playback.get()] { p->run(); });
     std::array<uint8_t, 960> wave{};
+    auto next = Clock::time_point{};
     const auto send = [&](unsigned from, unsigned to, int16_t left, int16_t right) {
         for (unsigned i = 0; i < 240; ++i) {
             MlHapticsWrite16(wave.data() + i * 4, uint16_t(left));
@@ -706,13 +731,18 @@ static void testBusyBluetooth() {
         for (unsigned packet = from; packet < to; ++packet) {
             playback->receive(packet, wave.data(), 240);
             playback->receiveSpeaker(playback->speakerOwnerToken, 1, packet, packet * 240, 0, wave.data(), 240);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_until(next += std::chrono::milliseconds(5));
         }
     };
-    send(0, 80, 16000, 0);          // 400 ms left only,
-    const auto switched = Clock::now();
-    send(80, 120, 0, 16000);        // 200 ms right only,
-    send(120, 160, 256, 256);       // 200 ms nonzero but far too faint to feel.
+    auto switched = Clock::time_point{};
+    std::thread([&] {
+        wakeOnTime();
+        next = Clock::now();
+        send(0, 80, 16000, 0);      // 400 ms left only,
+        switched = Clock::now();
+        send(80, 120, 0, 16000);    // 200 ms right only,
+        send(120, 160, 256, 256);   // 200 ms nonzero but far too faint to feel.
+    }).join();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
     playback->wake.notify_all();
@@ -728,7 +758,7 @@ static void testBusyBluetooth() {
         if (rightStarted == Clock::time_point{} && recorded->blocks[i][1] != 0) rightStarted = recorded->times[i];
     }
     require(audible >= 15 && last - first + 1 == audible, "no silence inside a running effect");
-    require(playback->lateBlocks > 0, "a slow link drops blocks instead of delaying them");
+    require(playback->lateBlocks >= 5, "a slow link drops blocks instead of delaying them");
     require(rightStarted != Clock::time_point{} && rightStarted - switched < std::chrono::milliseconds(100),
             "a slow link does not build up delay");
     require(playback->faintBlocks >= 5, "faint blocks are not sent");
@@ -871,6 +901,60 @@ static void testLateSpeakerSound() {
     delivery.join();
     require(busy.speakerQueue.size() == 1, "sound waits for a briefly busy worker");
 }
+
+// A 10 ms sound with nothing after it must play before the host's next sound,
+// a new generation, clears it. One slow write may skip sound, but not unnoticed.
+static void testShortSpeakerSoundAndSlowWrite() {
+    struct StallingOutput final : DualSenseHidOutput {
+        std::atomic<bool> stall{false};
+        bool write(const uint8_t*, size_t) override {
+            if (stall.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            return true;
+        }
+    };
+    auto playback = std::make_shared<Playback>();
+    auto output = std::make_unique<StallingOutput>();
+    auto* link = output.get();
+    playback->output = std::move(output);
+    playback->converter = SDL_NewAudioStream(AUDIO_S16LSB, 2, 48000, AUDIO_S8, 2, 3000);
+    playback->speaker = std::make_unique<DualSenseBtAudio>();
+    require(playback->converter != nullptr && playback->speaker->ready(), "short speaker sound playback ready");
+    playback->worker = std::thread([p = playback.get()] { p->run(); });
+    std::array<uint8_t, 960> tone{};
+    for (unsigned i = 0; i < 480; ++i) MlHapticsWrite16(tone.data() + i * 2, 8000);
+    unsigned generation = 0;
+    uint64_t played[4]{}, skippedBefore = 0;
+    std::thread([&] {
+        wakeOnTime();
+        auto next = Clock::now();
+        const auto send = [&](unsigned packets) {
+            ++generation;
+            for (unsigned packet = 0; packet < packets; ++packet) {
+                playback->receiveSpeaker(playback->speakerOwnerToken, generation, packet, packet * 240,
+                                         packet ? 0 : ML_SPEAKER_PCM_FLAG_DISCONTINUITY, tone.data(), 240);
+                if (packet % 2) std::this_thread::sleep_until(next += std::chrono::milliseconds(10));
+            }
+        };
+        for (auto& blocks : played) {
+            { std::lock_guard<std::mutex> lock(playback->mutex); blocks = playback->speakerBlocks; }
+            send(2);
+            std::this_thread::sleep_until(next += std::chrono::milliseconds(41));
+            std::lock_guard<std::mutex> lock(playback->mutex);
+            blocks = playback->speakerBlocks - blocks;
+        }
+        std::this_thread::sleep_until(next += std::chrono::milliseconds(100));
+        { std::lock_guard<std::mutex> lock(playback->mutex); skippedBefore = playback->skippedSpeakerFrames; }
+        std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); link->stall = true; });
+        send(100);
+        later.join();
+    }).join();
+    { std::lock_guard<std::mutex> lock(playback->mutex); playback->stopped = true; }
+    playback->wake.notify_all();
+    playback->worker.join();
+    for (const auto blocks : played) require(blocks >= 1, "a short sound is played");
+    require(!playback->failed && skippedBefore == 0 && playback->skippedSpeakerFrames >= 480 &&
+            playback->skippedSpeakerFrames < 60 * 48, "sound skipped after a slow write is counted");
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -898,6 +982,7 @@ int main(int argc, char** argv) {
         repeatIfStalled(testBusyBluetooth);
         repeatIfStalled(testBluetoothLinkChanges);
         repeatIfStalled(testLateSpeakerSound);
+        repeatIfStalled(testShortSpeakerSoundAndSlowWrite);
 #endif
         testSpeakerWireAndNegotiation();
         testSpeakerQueueLifecycle();

@@ -59,7 +59,7 @@ constexpr auto staleChunk = std::chrono::milliseconds(40);
 // the worker, which then holds its lock for microseconds just as the second one
 // comes in. Losing that one would also throw away the sound already waiting.
 void waitBriefly(std::unique_lock<std::mutex>& lock) {
-    const auto giveUp = Clock::now() + std::chrono::milliseconds(2);
+    const auto giveUp = Clock::now() + std::chrono::milliseconds(1);
     while (!lock.owns_lock() && Clock::now() < giveUp) {
         std::this_thread::yield();
         (void)lock.try_lock();
@@ -82,7 +82,7 @@ void wakeOnTime() {
     if (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
                           reinterpret_cast<thread_policy_t>(&policy),
                           THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS)
-        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "DualSense waveform output runs without punctual scheduling");
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "DualSense waveform output runs without punctual scheduling");
 }
 #endif
 
@@ -286,14 +286,16 @@ struct Playback final : Backend {
     // be felt. Awake, everything is sent, as on Windows and Linux.
     static constexpr int faintPeak = 3; // of 127
     uint64_t sentBlocks = 0, faintBlocks = 0, lateBlocks = 0;
-    uint64_t speakerBlocks = 0, unsentSpeakerFrames = 0, speakerGaps = 0, speakerCuts = 0;
+    uint64_t speakerBlocks = 0, unsentSpeakerFrames = 0, speakerGaps = 0, speakerCuts = 0, skippedSpeakerFrames = 0;
     bool motorsMoving = false;
 
     // Windows hands over speaker sound 10 ms at a time, and each piece can be
     // some 15 ms late behind the host's control loop and a video frame. Start
     // with 20 ms in reserve, or the first moments of every word break up.
     static constexpr size_t speakerStart = (DualSenseBtAudio::inputFrames + 960) * 2;
-    static constexpr auto speakerStartWait = std::chrono::milliseconds(45);
+    // A short sound may be all there is. The host starts over, which clears it
+    // here, when the next one comes more than 50 ms later: play it before that.
+    static constexpr auto speakerStartWait = std::chrono::milliseconds(30);
     static constexpr size_t speakerFade = 96; // 2 ms
     static constexpr auto lateHaptics = std::chrono::milliseconds(4);
 
@@ -319,10 +321,10 @@ struct Playback final : Backend {
         if (sentBlocks || unsentSpeakerFrames)
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "DualSense blocks: %llu sent (%llu with speaker sound), %llu too faint to feel, %llu dropped because they came late; "
-                        "speaker sound: %llu cuts because it came late, %llu gaps on the way, %llu ms not sent because the link sleeps",
+                        "speaker sound: %llu cuts because it came late, %llu gaps on the way, %llu ms skipped to catch up, %llu ms not sent because the link sleeps",
                         (unsigned long long)sentBlocks, (unsigned long long)speakerBlocks, (unsigned long long)faintBlocks,
                         (unsigned long long)lateBlocks, (unsigned long long)speakerCuts, (unsigned long long)speakerGaps,
-                        (unsigned long long)unsentSpeakerFrames / 48);
+                        (unsigned long long)skippedSpeakerFrames / 48, (unsigned long long)unsentSpeakerFrames / 48);
 #endif
     }
 
@@ -429,8 +431,16 @@ struct Playback final : Backend {
                 }
                 // Bound latency if the network producer gets ahead.
 #ifdef __APPLE__
-                if (speakerFifo.size() > speakerStart * 2)
-                    speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - speakerStart);
+                if (speakerFifo.size() > speakerStart * 2) {
+                    // After a slow write. Blend over the skipped part, without a click.
+                    const size_t skipped = speakerFifo.size() - speakerStart;
+                    skippedSpeakerFrames += skipped / 2;
+                    for (size_t i = 0; i < speakerFade * 2; ++i) {
+                        const int in = int(i / 2), out = int(speakerFade) - in;
+                        speakerFifo[skipped + i] = int16_t((speakerFifo[i] * out + speakerFifo[skipped + i] * in) / int(speakerFade));
+                    }
+                    speakerFifo.erase(speakerFifo.begin(), speakerFifo.begin() + skipped);
+                }
 #else
                 if (speakerFifo.size() > DualSenseBtAudio::inputFrames * 2 * 4)
                     speakerFifo.erase(speakerFifo.begin(), speakerFifo.end() - DualSenseBtAudio::inputFrames * 2);
@@ -491,7 +501,8 @@ struct Playback final : Backend {
 #ifdef __APPLE__
             if (speakerPending && !speakerPrimed &&
                 (speakerFifo.size() >= speakerStart ||
-                 (!speakerFifo.empty() && now - speakerFirstNonzero >= speakerStartWait))) speakerPrimed = true;
+                 (!speakerFifo.empty() && speakerFirstNonzero != Clock::time_point{} &&
+                  now - speakerFirstNonzero >= speakerStartWait))) speakerPrimed = true;
 #else
             if (speakerPending && !speakerPrimed &&
                 (speakerFifo.size() >= DualSenseBtAudio::inputFrames * 2 ||
@@ -524,7 +535,7 @@ struct Playback final : Backend {
                     for (size_t i = 0; i < std::min(ready, speakerFade * 2); ++i)
                         speakerSamples[ready - 1 - i] = int16_t(speakerSamples[ready - 1 - i] * int(i / 2) / int(speakerFade));
                     speakerPrimed = false;
-                    speakerFirstNonzero = now;
+                    speakerFirstNonzero = {}; // Wait from when sound returns.
                     speakerFadeIn = true;
                 }
 #endif

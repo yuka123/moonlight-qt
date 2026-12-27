@@ -30,8 +30,8 @@ public:
         started = now;
         reports = 0;
         const int verdict = rate >= awakeRate;
-        if (verdict == state) { windows = 0; return false; }
-        if (++windows < windowsToChange) return false;
+        if (verdict != candidate) { candidate = verdict; windows = 0; }
+        if (verdict == state || ++windows < windowsToChange) return false;
         windows = 0;
         state = verdict;
         return true;
@@ -42,6 +42,7 @@ public:
 private:
     Clock::time_point started {};
     unsigned reports = 0, windows = 0;
+    int candidate = -1;
     std::atomic<unsigned> rate {0};
     std::atomic<int> state {-1}; // Unknown counts as asleep.
 };
